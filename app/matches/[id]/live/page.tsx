@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 
 type MatchData = {
@@ -37,8 +37,17 @@ type SituationTypeRow = {
   xg_value: number;
 };
 
+type PostSituationState = {
+  situationId: string;
+  teamSide: "home" | "away";
+  situationTypeKey: string;
+  situationLabel: string;
+  xgValue: number;
+} | null;
+
 export default function LiveMatchPage() {
   const params = useParams();
+  const router = useRouter();
   const matchId = params.id as string;
   const supabase = createClient();
 
@@ -47,11 +56,10 @@ export default function LiveMatchPage() {
   const [situationTypes, setSituationTypes] = useState<SituationTypeRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [deletingLatest, setDeletingLatest] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [period, setPeriod] = useState(1);
-  const [matchMinute, setMatchMinute] = useState("");
-  const [matchSecondInput, setMatchSecondInput] = useState("");
-  const [notes, setNotes] = useState("");
+  const [postSituation, setPostSituation] = useState<PostSituationState>(null);
 
   useEffect(() => {
     void loadData();
@@ -112,7 +120,8 @@ export default function LiveMatchPage() {
   async function addSituation(teamSide: "home" | "away", type: SituationTypeRow) {
     if (!match) return;
 
-    setSavingKey(`${teamSide}-${type.key}`);
+    const key = `${teamSide}-${type.key}`;
+    setSavingKey(key);
     setErrorMessage("");
 
     try {
@@ -124,35 +133,37 @@ export default function LiveMatchPage() {
       if (userError) throw userError;
       if (!user) throw new Error("Du måste vara inloggad.");
 
-      const minute = Number(matchMinute || "0");
-      const second = Number(matchSecondInput || "0");
-
-      if (Number.isNaN(minute) || Number.isNaN(second)) {
-        throw new Error("Ogiltig matchtid.");
-      }
-
-      const totalSeconds = minute * 60 + second;
-
-      const { error } = await supabase.from("situation_events").insert({
-        match_id: match.id,
-        team_id: match.team_id,
-        player_id: null,
-        period,
-        match_second: totalSeconds,
-        start_x: null,
-        start_y: null,
-        situation_type_key: type.key,
-        xg_value: type.xg_value,
-        outcome: null,
-        notes: notes || null,
-        created_by: user.id,
-        team_side: teamSide,
-      });
+      const { data, error } = await supabase
+        .from("situation_events")
+        .insert({
+          match_id: match.id,
+          team_id: match.team_id,
+          player_id: null,
+          period,
+          match_second: 0,
+          start_x: null,
+          start_y: null,
+          situation_type_key: type.key,
+          xg_value: type.xg_value,
+          outcome: null,
+          notes: null,
+          created_by: user.id,
+          team_side: teamSide,
+        })
+        .select("id")
+        .single();
 
       if (error) throw error;
 
-      setNotes("");
       await loadData();
+
+      setPostSituation({
+        situationId: data.id,
+        teamSide,
+        situationTypeKey: type.key,
+        situationLabel: shortenLabel(type.label),
+        xgValue: Number(type.xg_value),
+      });
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Kunde inte logga situationen."
@@ -160,6 +171,48 @@ export default function LiveMatchPage() {
     } finally {
       setSavingKey(null);
     }
+  }
+
+  async function deleteLatestEvent() {
+    if (events.length === 0) return;
+
+    setDeletingLatest(true);
+    setErrorMessage("");
+
+    try {
+      const latest = events[0];
+
+      const { error } = await supabase
+        .from("situation_events")
+        .delete()
+        .eq("id", latest.id);
+
+      if (error) throw error;
+
+      await loadData();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Kunde inte ångra senaste."
+      );
+    } finally {
+      setDeletingLatest(false);
+    }
+  }
+
+  function goToShotLogging(resultPreset?: "goal") {
+    if (!postSituation) return;
+
+    const search = new URLSearchParams({
+      situationId: postSituation.situationId,
+      teamSide: postSituation.teamSide,
+      period: String(period),
+    });
+
+    if (resultPreset) {
+      search.set("resultPreset", resultPreset);
+    }
+
+    router.push(`/matches/${matchId}/shots/new?${search.toString()}`);
   }
 
   const homeXg = useMemo(() => {
@@ -174,204 +227,214 @@ export default function LiveMatchPage() {
       .reduce((sum, event) => sum + Number(event.xg_value), 0);
   }, [events]);
 
-  const teamName = getTeamName(match?.teams);
+  const teamName = getTeamName(match?.teams) ?? "Hemma";
+  const awayName = match?.opponent_name ?? "Borta";
+  const latest = events[0] ?? null;
+
+  const compactTypes = situationTypes.map((type) => ({
+    ...type,
+    shortLabel: shortenLabel(type.label),
+  }));
 
   if (loading) {
     return (
-      <main className="min-h-screen bg-black px-6 py-10 text-white">
-        <div className="mx-auto max-w-6xl">Laddar...</div>
+      <main className="min-h-screen bg-black px-3 py-4 text-white">
+        <div className="mx-auto max-w-md">Laddar...</div>
       </main>
     );
   }
 
   return (
     <main className="min-h-screen bg-black text-white">
-      <div className="mx-auto max-w-6xl px-6 py-10">
-        <Link
-          href={`/matches/${matchId}`}
-          className="text-sm text-white/60 hover:text-white"
-        >
-          ← Tillbaka till matchen
-        </Link>
+      <div className="mx-auto flex max-w-md flex-col gap-3 px-3 py-3 pb-32">
+        <div className="flex items-center justify-between">
+          <Link
+            href={`/matches/${matchId}`}
+            className="text-sm text-white/65 hover:text-white"
+          >
+            ← Tillbaka
+          </Link>
 
-        <div className="mt-6 rounded-2xl border border-white/10 bg-white/5 p-6">
-          <h1 className="text-3xl font-semibold">
-            {teamName ?? "Lag"} vs {match?.opponent_name ?? "Motståndare"}
+          <button
+            onClick={deleteLatestEvent}
+            disabled={events.length === 0 || deletingLatest}
+            className="rounded-xl border border-red-400/25 bg-red-500/10 px-3 py-2 text-xs text-red-200 disabled:opacity-50"
+          >
+            {deletingLatest ? "Ångrar..." : "Ångra senaste"}
+          </button>
+        </div>
+
+        <section className="rounded-3xl border border-white/10 bg-white/5 p-4">
+          <h1 className="truncate text-xl font-semibold">
+            {teamName} vs {awayName}
           </h1>
 
-          <div className="mt-6 grid gap-4 md:grid-cols-2">
-            <div className="rounded-2xl bg-black/40 p-5">
-              <p className="text-sm text-white/50">Eget lag xG</p>
-              <p className="mt-2 text-4xl font-bold">{homeXg.toFixed(2)}</p>
-            </div>
-
-            <div className="rounded-2xl bg-black/40 p-5">
-              <p className="text-sm text-white/50">Motståndare xG</p>
-              <p className="mt-2 text-4xl font-bold">{awayXg.toFixed(2)}</p>
-            </div>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <MiniScoreCard label={teamName} value={homeXg} accent="home" />
+            <MiniScoreCard label={awayName} value={awayXg} accent="away" />
           </div>
 
-          {errorMessage && (
-            <div className="mt-4 rounded-xl bg-red-500/10 px-4 py-3 text-sm text-red-300">
-              {errorMessage}
-            </div>
-          )}
-        </div>
-
-        <div className="mt-8 rounded-2xl border border-white/10 bg-white/5 p-6">
-          <h2 className="text-xl font-semibold">Matchinfo för loggning</h2>
-
-          <div className="mt-4 grid gap-4 md:grid-cols-4">
-            <div>
-              <label className="mb-1 block text-sm font-medium">Period</label>
-              <select
-                value={period}
-                onChange={(e) => setPeriod(Number(e.target.value))}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
+          <div className="mt-3 flex items-center gap-2">
+            {[1, 2, 3, 4].map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setPeriod(p)}
+                className={`rounded-xl px-3 py-2 text-xs font-semibold ${
+                  period === p
+                    ? "bg-white text-black"
+                    : "border border-white/10 bg-black text-white/80"
+                }`}
               >
-                <option value={1}>Period 1</option>
-                <option value={2}>Period 2</option>
-                <option value={3}>Period 3</option>
-                <option value={4}>Förlängning</option>
-              </select>
-            </div>
+                {p === 4 ? "ÖT" : `P${p}`}
+              </button>
+            ))}
+          </div>
+        </section>
 
-            <div>
-              <label className="mb-1 block text-sm font-medium">Minut</label>
-              <input
-                type="number"
-                min="0"
-                value={matchMinute}
-                onChange={(e) => setMatchMinute(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
-                placeholder="12"
-              />
-            </div>
+        {errorMessage && (
+          <div className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-300">
+            {errorMessage}
+          </div>
+        )}
 
-            <div>
-              <label className="mb-1 block text-sm font-medium">Sekund</label>
-              <input
-                type="number"
-                min="0"
-                max="59"
-                value={matchSecondInput}
-                onChange={(e) => setMatchSecondInput(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
-                placeholder="34"
-              />
+        <section className="overflow-hidden rounded-3xl border border-white/10 bg-white/5">
+          <div className="grid grid-cols-[1fr_auto_auto] gap-2 border-b border-white/10 bg-black/25 px-3 py-3">
+            <div className="text-xs font-semibold uppercase tracking-wide text-white/45">
+              Situation
             </div>
-
-            <div>
-              <label className="mb-1 block text-sm font-medium">Notering</label>
-              <input
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
-                placeholder="Valfritt"
-              />
+            <div className="text-center text-xs font-semibold uppercase tracking-wide text-white/45">
+              {truncateTeam(teamName)}
+            </div>
+            <div className="text-center text-xs font-semibold uppercase tracking-wide text-white/45">
+              {truncateTeam(awayName)}
             </div>
           </div>
-        </div>
 
-        <div className="mt-8 grid gap-6 lg:grid-cols-2">
-          <SituationPanel
-            title={teamName ?? "Eget lag"}
-            types={situationTypes}
-            savingKey={savingKey}
-            side="home"
-            onAdd={addSituation}
-          />
-
-          <SituationPanel
-            title={match?.opponent_name ?? "Motståndare"}
-            types={situationTypes}
-            savingKey={savingKey}
-            side="away"
-            onAdd={addSituation}
-          />
-        </div>
-
-        <div className="mt-8 rounded-2xl border border-white/10 bg-white/5 p-6">
-          <h2 className="text-xl font-semibold">Senaste situationer</h2>
-
-          <div className="mt-4 space-y-3">
-            {events.length === 0 ? (
-              <p className="text-white/60">Inga situationer loggade ännu.</p>
-            ) : (
-              events.map((event) => (
-                <div
-                  key={event.id}
-                  className="flex items-center justify-between rounded-xl border border-white/10 bg-black/40 p-4"
-                >
-                  <div>
-                    <p className="font-medium">
-                      {event.team_side === "away"
-                        ? match?.opponent_name ?? "Motståndare"
-                        : teamName ?? "Eget lag"}{" "}
-                      – {getSituationLabel(event.situation_type_key, situationTypes)}
-                    </p>
-
-                    <p className="text-sm text-white/50">
-                      Period {event.period} • {formatMatchClock(event.match_second)}
-                    </p>
-
-                    {event.notes && (
-                      <p className="mt-1 text-sm text-white/60">{event.notes}</p>
-                    )}
+          <div className="grid gap-2 p-3">
+            {compactTypes.map((type) => (
+              <div
+                key={type.key}
+                className="grid grid-cols-[1fr_auto_auto] items-center gap-2 rounded-2xl border border-white/10 bg-black/30 px-3 py-2.5"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold">
+                    {type.shortLabel}
                   </div>
-
-                  <p className="font-semibold">
-                    +{Number(event.xg_value).toFixed(2)}
-                  </p>
+                  <div className="text-xs text-white/45">
+                    {Number(type.xg_value).toFixed(2)}
+                  </div>
                 </div>
-              ))
-            )}
+
+                <button
+                  onClick={() => addSituation("home", type)}
+                  disabled={!!savingKey}
+                  className="flex h-11 min-w-[72px] items-center justify-center rounded-xl bg-emerald-500/18 px-3 text-sm font-semibold text-white ring-1 ring-emerald-400/20 transition active:scale-[0.98] disabled:opacity-60"
+                >
+                  {savingKey === `home-${type.key}` ? "..." : "+"}
+                </button>
+
+                <button
+                  onClick={() => addSituation("away", type)}
+                  disabled={!!savingKey}
+                  className="flex h-11 min-w-[72px] items-center justify-center rounded-xl bg-orange-500/18 px-3 text-sm font-semibold text-white ring-1 ring-orange-400/20 transition active:scale-[0.98] disabled:opacity-60"
+                >
+                  {savingKey === `away-${type.key}` ? "..." : "+"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-white/10 bg-white/5 px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold">Senaste</h2>
+            <span className="text-xs text-white/45">{events.length} totalt</span>
+          </div>
+
+          {latest ? (
+            <div className="mt-2 flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-black/35 px-3 py-3">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium">
+                  {latest.team_side === "away" ? awayName : teamName} –{" "}
+                  {shortenLabel(getSituationLabel(latest.situation_type_key, situationTypes))}
+                </p>
+                <p className="mt-1 text-xs text-white/45">Period {latest.period}</p>
+              </div>
+
+              <div className="rounded-xl bg-white/5 px-3 py-1.5 text-sm font-semibold">
+                +{Number(latest.xg_value).toFixed(2)}
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-sm text-white/55">Inget loggat ännu.</p>
+          )}
+        </section>
+      </div>
+
+      {postSituation && (
+        <div className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-neutral-950/98 p-4 shadow-2xl backdrop-blur">
+          <div className="mx-auto max-w-md">
+            <div className="rounded-3xl border border-white/10 bg-white/5 p-4">
+              <p className="text-xs uppercase tracking-wide text-white/45">
+                Situation loggad
+              </p>
+              <h3 className="mt-1 text-lg font-semibold">
+                {postSituation.teamSide === "away" ? awayName : teamName} –{" "}
+                {postSituation.situationLabel}
+              </h3>
+              <p className="mt-1 text-sm text-white/60">
+                xG +{postSituation.xgValue.toFixed(2)}
+              </p>
+
+              <div className="mt-4 grid gap-2">
+                <button
+                  onClick={() => setPostSituation(null)}
+                  className="rounded-2xl border border-white/10 bg-black px-4 py-3 text-sm font-medium text-white"
+                >
+                  Inget avslut
+                </button>
+
+                <button
+                  onClick={() => goToShotLogging()}
+                  className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-black"
+                >
+                  Logga skott
+                </button>
+
+                <button
+                  onClick={() => goToShotLogging("goal")}
+                  className="rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-black"
+                >
+                  Logga mål direkt
+                </button>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </main>
   );
 }
 
-function SituationPanel({
-  title,
-  types,
-  side,
-  savingKey,
-  onAdd,
+function MiniScoreCard({
+  label,
+  value,
+  accent,
 }: {
-  title: string;
-  types: SituationTypeRow[];
-  side: "home" | "away";
-  savingKey: string | null;
-  onAdd: (teamSide: "home" | "away", type: SituationTypeRow) => void;
+  label: string;
+  value: number;
+  accent: "home" | "away";
 }) {
+  const accentClass =
+    accent === "home"
+      ? "border-emerald-500/20 bg-emerald-500/10"
+      : "border-orange-500/20 bg-orange-500/10";
+
   return (
-    <div className="rounded-2xl border border-white/10 bg-white/5 p-6">
-      <h2 className="text-xl font-semibold">{title}</h2>
-
-      <div className="mt-4 grid gap-3">
-        {types.map((type) => {
-          const key = `${side}-${type.key}`;
-          const isSaving = savingKey === key;
-
-          return (
-            <button
-              key={type.key}
-              onClick={() => onAdd(side, type)}
-              disabled={!!savingKey}
-              className="rounded-xl bg-white px-4 py-3 text-left text-black transition hover:opacity-90 disabled:opacity-60"
-            >
-              <div className="font-semibold">
-                {isSaving ? "Sparar..." : type.label}
-              </div>
-              <div className="text-sm opacity-70">
-                xG {Number(type.xg_value).toFixed(2)}
-              </div>
-            </button>
-          );
-        })}
-      </div>
+    <div className={`rounded-2xl border p-3 ${accentClass}`}>
+      <p className="truncate text-xs text-white/60">{label}</p>
+      <p className="mt-1 text-3xl font-bold leading-none">{value.toFixed(2)}</p>
     </div>
   );
 }
@@ -397,8 +460,20 @@ function getSituationLabel(key: string, types: SituationTypeRow[]) {
   return found?.label ?? key;
 }
 
-function formatMatchClock(totalSeconds: number) {
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+function shortenLabel(label: string) {
+  switch (label.toLowerCase()) {
+    case "power play":
+      return "PP";
+    case "uppspel / etablerat anfall":
+      return "Etablerat";
+    case "lågkvalitativ chans":
+      return "Slask";
+    default:
+      return label;
+  }
+}
+
+function truncateTeam(name: string) {
+  if (name.length <= 8) return name;
+  return `${name.slice(0, 8)}…`;
 }
