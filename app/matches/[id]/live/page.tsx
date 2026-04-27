@@ -1,65 +1,121 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
+import {
+  formatLiveFormationMeta,
+  truncateFormationName,
+} from "@/features/matches/lib/live-formatters";
+import { resolveFourOnFour as resolveFourOnFourApi } from "@/features/matches/api/resolve-four-on-four";
+import LiveActiveFormationBar from "@/features/matches/components/live/LiveActiveFormationBar";
+import { getFirstFormationForMode } from "@/features/matches/lib/live-formations";
 import { createClient } from "@/lib/supabase/client";
+import { useLiveUi } from "@/features/matches/hooks/use-live-ui";
+import {
+  getAwayBaseTypes,
+  getAwayXg,
+  getCurrentStrengthStateForTeam,
+  getHomeBaseTypes,
+  getHomeXg,
+  getLatestSituationEvent,
+  getLiveAwayName,
+  getLiveTeamName,
+} from "@/features/matches/lib/live-derived";
+import { truncateTeam } from "@/features/matches/lib/match-formatters";
 
-type MatchData = {
+import { loadLiveMatchData } from "@/features/matches/api/load-live-match-data";
+import { deleteShotEvent } from "@/features/matches/api/delete-shot-event";
+import { deleteSituationEvent } from "@/features/matches/api/delete-situation-event";
+import { deleteLatestLiveEvent } from "@/features/matches/api/delete-latest-live-event";
+import { setEvenStrength as setEvenStrengthApi } from "@/features/matches/api/set-even-strength";
+import { activatePowerPlay as activatePowerPlayApi } from "@/features/matches/api/activate-power-play";
+import { activateFourOnFour as activateFourOnFourApi } from "@/features/matches/api/activate-four-on-four";
+import { saveDesktopShot as saveDesktopShotApi } from "@/features/matches/api/save-desktop-shot";
+
+import MobileLiveView from "@/features/matches/components/live/MobileLiveView";
+import DesktopLiveView from "@/features/matches/components/live/DesktopLiveView";
+
+import LiveTransitionChoiceSheet from "./components/LiveTransitionChoiceSheet";
+import LivePostSituationSheet from "./components/LivePostSituationSheet";
+import LiveEventLogSheet from "./components/LiveEventLogSheet";
+import {
+  formatStrengthLabel,
+  getAnalysisTeamName,
+  shortenAnalysisLabel,
+} from "@/features/matches/lib/analysis-formatters";
+import {
+  getSituationLabel,
+  isTransitionSituation,
+  shortenLabel,
+} from "./lib/live-utils";
+
+import type {
+  CompactSituationType,
+  MatchData,
+  MatchStrengthStateRow,
+  Player,
+  PostSituationState,
+  ShotEventRow,
+  SituationEventRow,
+  SituationTypeRow,
+  TransitionChoiceState,
+} from "./lib/live-types";
+type LiveMatchFormation = {
   id: string;
-  team_id: string;
-  opponent_name: string;
-  teams:
-    | {
-        name: string;
-      }
-    | {
-        name: string;
-      }[]
-    | null;
+  label: string | null;
+  is_active: boolean;
+  formation_id: string | null;
+  formation_name: string | null;
+  formation_type: string | null;
+  strength_state: string | null;
 };
-
-type SituationEventRow = {
+type LiveFormationPlayer = {
   id: string;
-  team_side: "home" | "away" | null;
-  period: number;
-  match_second: number;
-  situation_type_key: string;
-  xg_value: number;
-  outcome: string | null;
-  notes: string | null;
-  created_at: string;
+  player_id: string;
+  formation_id: string;
 };
-
-type SituationTypeRow = {
-  key: string;
-  label: string;
-  xg_value: number;
-};
-
-type PostSituationState = {
-  situationId: string;
-  teamSide: "home" | "away";
-  situationTypeKey: string;
-  situationLabel: string;
-  xgValue: number;
-} | null;
 
 export default function LiveMatchPage() {
   const params = useParams();
   const router = useRouter();
   const matchId = params.id as string;
-  const supabase = createClient();
+    const supabase = createClient();
+
+  const zoneRef = useRef<HTMLDivElement | null>(null);
 
   const [match, setMatch] = useState<MatchData | null>(null);
   const [events, setEvents] = useState<SituationEventRow[]>([]);
+  const [shots, setShots] = useState<ShotEventRow[]>([]);
   const [situationTypes, setSituationTypes] = useState<SituationTypeRow[]>([]);
+  const [players, setPlayers] = useState<Player[]>([]);
+  const [matchFormations, setMatchFormations] = useState<LiveMatchFormation[]>([]);
+const [updatingFormationId, setUpdatingFormationId] = useState<string | null>(null);
+const [activeFormationPlayerIds, setActiveFormationPlayerIds] = useState<string[]>([]);
+  const [strengthStates, setStrengthStates] = useState<MatchStrengthStateRow[]>(
+    []
+  );
   const [loading, setLoading] = useState(true);
-  const [savingKey, setSavingKey] = useState<string | null>(null);
   const [deletingLatest, setDeletingLatest] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
-  const [period, setPeriod] = useState(1);
+  const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
+  const [savingDesktopShot, setSavingDesktopShot] = useState(false);
+  const [strengthUpdating, setStrengthUpdating] = useState(false);
   const [postSituation, setPostSituation] = useState<PostSituationState>(null);
+
+  const {
+    period,
+    setPeriod,
+    isEventLogOpen,
+    setIsEventLogOpen,
+    savingKey,
+    setSavingKey,
+    errorMessage,
+    setErrorMessage,
+    transitionChoice,
+    setTransitionChoice,
+    desktopDraft,
+    setDesktopDraft,
+  } = useLiveUi();
 
   useEffect(() => {
     void loadData();
@@ -70,44 +126,71 @@ export default function LiveMatchPage() {
     setErrorMessage("");
 
     try {
-      const { data: matchData, error: matchError } = await supabase
-        .from("matches")
-        .select(
-          `
-            id,
-            team_id,
-            opponent_name,
-            teams (
-              name
-            )
-          `
-        )
-        .eq("id", matchId)
-        .single();
+      const data = await loadLiveMatchData(supabase, matchId);
 
-      if (matchError) throw matchError;
+      setMatch(data.match);
+      setEvents(data.events);
+      setShots(data.shots);
+      setSituationTypes(data.situationTypes);
+      setPlayers(data.players);
+      setStrengthStates(data.strengthStates);
+      const { data: formationRows, error: formationError } = await supabase
+  .from("match_formations")
+  .select(`
+    id,
+    label,
+    is_active,
+    formation_id,
+    formations (
+      name,
+      type,
+      strength_state
+    )
+  `)
+  .eq("match_id", matchId)
+  .eq("team_side", "home")
+  .order("sort_order", { ascending: true });
 
-      const { data: eventData, error: eventsError } = await supabase
-        .from("situation_events")
-        .select(
-          "id, team_side, period, match_second, situation_type_key, xg_value, outcome, notes, created_at"
-        )
-        .eq("match_id", matchId)
-        .order("created_at", { ascending: false });
+if (formationError) throw formationError;
 
-      if (eventsError) throw eventsError;
+setMatchFormations(
+  (formationRows ?? []).map((row: any) => {
+    const joined = Array.isArray(row.formations)
+      ? row.formations[0] ?? null
+      : row.formations;
 
-      const { data: typesData, error: typesError } = await supabase
-        .from("situation_types")
-        .select("key, label, xg_value")
-        .eq("is_active", true)
-        .order("sort_order", { ascending: true });
+    return {
+      id: row.id,
+      label: row.label,
+      is_active: row.is_active,
+      formation_id: row.formation_id,
+      formation_name: joined?.name ?? null,
+      formation_type: joined?.type ?? null,
+      strength_state: joined?.strength_state ?? null,
+    };
+  })
+);
+const activeFormationRow = (formationRows ?? []).find(
+  (row: any) => row.is_active
+);
 
-      if (typesError) throw typesError;
+if (activeFormationRow?.formation_id) {
+  const { data: formationPlayers, error: formationPlayersError } =
+    await supabase
+      .from("formation_players")
+      .select("id, player_id, formation_id")
+      .eq("formation_id", activeFormationRow.formation_id);
 
-      setMatch(matchData as MatchData);
-      setEvents((eventData ?? []) as SituationEventRow[]);
-      setSituationTypes((typesData ?? []) as SituationTypeRow[]);
+  if (formationPlayersError) throw formationPlayersError;
+
+  setActiveFormationPlayerIds(
+    ((formationPlayers ?? []) as LiveFormationPlayer[])
+      .map((player) => player.player_id)
+      .filter(Boolean)
+  );
+} else {
+  setActiveFormationPlayerIds([]);
+}
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Kunde inte ladda livevyn."
@@ -116,8 +199,222 @@ export default function LiveMatchPage() {
       setLoading(false);
     }
   }
+  async function setActiveFormation(matchFormationId: string) {
+    setUpdatingFormationId(matchFormationId);
+    setErrorMessage("");
 
-  async function addSituation(teamSide: "home" | "away", type: SituationTypeRow) {
+    try {
+      const { error: clearError } = await supabase
+        .from("match_formations")
+        .update({ is_active: false })
+        .eq("match_id", matchId)
+        .eq("team_side", "home");
+
+      if (clearError) throw clearError;
+
+      const { error: activeError } = await supabase
+        .from("match_formations")
+        .update({ is_active: true })
+        .eq("id", matchFormationId);
+
+      if (activeError) throw activeError;
+
+      await loadData();
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Kunde inte byta aktiv femma."
+      );
+    } finally {
+      setUpdatingFormationId(null);
+    }
+  }
+  function clearTransientUi() {
+    setPostSituation(null);
+    setTransitionChoice(null);
+    setDesktopDraft(null);
+  }
+
+  async function setEvenStrength() {
+    if (!match) return;
+
+    setStrengthUpdating(true);
+    setErrorMessage("");
+
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) throw new Error("Du måste vara inloggad.");
+
+      await setEvenStrengthApi({
+        supabase,
+        matchId: match.id,
+        userId: user.id,
+        period,
+        strengthStates,
+      });
+
+      clearTransientUi();
+await loadData();
+await autoActivateFormationForCurrentState(
+  "even_strength",
+  "even_strength"
+);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Kunde inte återställa till 5v5."
+      );
+    } finally {
+      setStrengthUpdating(false);
+    }
+  }
+  async function autoActivateFormationForCurrentState(
+  nextHomeState: string,
+  nextAwayState: string
+) {
+  const nextFormation = getFirstFormationForMode(
+    matchFormations,
+    nextHomeState,
+    nextAwayState
+  );
+
+  if (!nextFormation) return;
+
+  if (nextFormation.is_active) return;
+
+  await setActiveFormation(nextFormation.id);
+}
+async function resolveFourOnFour(nextPowerPlaySide: "home" | "away") {
+  if (!match) return;
+
+  setStrengthUpdating(true);
+  setErrorMessage("");
+
+  try {
+    const {
+      data: { user },
+      error: userError,
+    } = await supabase.auth.getUser();
+
+    if (userError) throw userError;
+    if (!user) throw new Error("Du måste vara inloggad.");
+
+    await resolveFourOnFourApi({
+      supabase,
+      matchId: match.id,
+      userId: user.id,
+      period,
+      strengthStates,
+      nextPowerPlaySide,
+    });
+
+    clearTransientUi();
+await loadData();
+await autoActivateFormationForCurrentState(
+  nextPowerPlaySide === "home" ? "power_play" : "box_play",
+  nextPowerPlaySide === "away" ? "power_play" : "box_play"
+);
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte avsluta 4v4."
+    );
+  } finally {
+    setStrengthUpdating(false);
+  }
+}
+async function activateFourOnFour() {
+  if (!match) return;
+
+  setStrengthUpdating(true);
+  setErrorMessage("");
+
+  try {
+    const {
+      data: { user },
+      error: userError,
+    } = await supabase.auth.getUser();
+
+    if (userError) throw userError;
+    if (!user) throw new Error("Du måste vara inloggad.");
+
+    await activateFourOnFourApi({
+      supabase,
+      matchId: match.id,
+      userId: user.id,
+      period,
+      strengthStates,
+    });
+
+    clearTransientUi();
+    await loadData();
+    await autoActivateFormationForCurrentState(
+      "four_on_four",
+      "four_on_four"
+    );
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte starta 4v4."
+    );
+  } finally {
+    setStrengthUpdating(false);
+  }
+}
+  async function activatePowerPlay(teamSide: "home" | "away") {
+    if (!match) return;
+
+    setStrengthUpdating(true);
+    setErrorMessage("");
+
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) throw new Error("Du måste vara inloggad.");
+
+      await activatePowerPlayApi({
+        supabase,
+        matchId: match.id,
+        userId: user.id,
+        teamSide,
+        period,
+        strengthStates,
+      });
+
+      await loadData();
+await autoActivateFormationForCurrentState(
+  teamSide === "home" ? "power_play" : "box_play",
+  teamSide === "away" ? "power_play" : "box_play"
+);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Kunde inte starta PP/BP."
+      );
+    } finally {
+      setStrengthUpdating(false);
+    }
+  }
+
+  function getCurrentStrengthState(teamSide: "home" | "away") {
+    const found = strengthStates.find(
+      (s) => s.team_side === teamSide && s.is_active
+    );
+    return found?.state_type ?? "even_strength";
+  }
+
+  function canOpenShotFlowForSituation(typeKey: string) {
+    return !["power_play", "penalty"].includes(typeKey);
+  }
+
+  async function addSituation(
+    teamSide: "home" | "away",
+    type: SituationTypeRow | CompactSituationType
+  ) {
     if (!match) return;
 
     const key = `${teamSide}-${type.key}`;
@@ -132,6 +429,12 @@ export default function LiveMatchPage() {
 
       if (userError) throw userError;
       if (!user) throw new Error("Du måste vara inloggad.");
+
+      const currentState = getCurrentStrengthState(teamSide);
+
+      if (currentState === "power_play" && type.key !== "power_play") {
+        throw new Error("Lag i PP ska logga skott/mål, inte nya xG-situationer.");
+      }
 
       const { data, error } = await supabase
         .from("situation_events")
@@ -155,14 +458,53 @@ export default function LiveMatchPage() {
 
       if (error) throw error;
 
+      if (type.key === "power_play") {
+        await activatePowerPlay(teamSide);
+        clearTransientUi();
+        return;
+      }
+
+      if (!canOpenShotFlowForSituation(type.key)) {
+        await loadData();
+        clearTransientUi();
+        return;
+      }
+
       await loadData();
 
-      setPostSituation({
+      if (isTransitionSituation(type)) {
+        setPostSituation(null);
+        setDesktopDraft(null);
+        setTransitionChoice({
+          situationId: data.id,
+          teamSide,
+          situationLabel: shortenLabel(type.label),
+          xgValue: Number(type.xg_value),
+        });
+        return;
+      }
+
+      const nextPost: PostSituationState = {
         situationId: data.id,
         teamSide,
-        situationTypeKey: type.key,
         situationLabel: shortenLabel(type.label),
         xgValue: Number(type.xg_value),
+      };
+
+      setTransitionChoice(null);
+      setPostSituation(nextPost);
+
+      setDesktopDraft({
+        situationId: data.id,
+        teamSide,
+        situationLabel: shortenLabel(type.label),
+        shotResult: "saved",
+        playerId: "",
+        shotType: "",
+        notes: "",
+        x: null,
+        y: null,
+        shotOnly: false,
       });
     } catch (err) {
       setErrorMessage(
@@ -173,307 +515,406 @@ export default function LiveMatchPage() {
     }
   }
 
-  async function deleteLatestEvent() {
-    if (events.length === 0) return;
+  const homeXg = useMemo(() => getHomeXg(events), [events]);
+const awayXg = useMemo(() => getAwayXg(events), [events]);
+const latest = useMemo(() => getLatestSituationEvent(events), [events]);
+  function startShotOnlyFlow(teamSide: "home" | "away", preset?: "goal") {
+    const label = preset === "goal" ? "PP-mål" : "PP-skott";
 
-    setDeletingLatest(true);
-    setErrorMessage("");
+    setTransitionChoice(null);
+    setPostSituation({
+      situationId: null,
+      teamSide,
+      situationLabel: label,
+      xgValue: 0,
+      shotOnly: true,
+      resultPreset: preset,
+    });
 
-    try {
-      const latest = events[0];
-
-      const { error } = await supabase
-        .from("situation_events")
-        .delete()
-        .eq("id", latest.id);
-
-      if (error) throw error;
-
-      await loadData();
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Kunde inte ångra senaste."
-      );
-    } finally {
-      setDeletingLatest(false);
-    }
+    setDesktopDraft({
+      situationId: null,
+      teamSide,
+      situationLabel: label,
+      shotResult: preset === "goal" ? "goal" : "saved",
+      playerId: "",
+      shotType: "",
+      notes: "",
+      x: null,
+      y: null,
+      shotOnly: true,
+    });
   }
 
-  function goToShotLogging(resultPreset?: "goal") {
+  function openShotFlowFromTransition(choice: NonNullable<TransitionChoiceState>) {
+    setTransitionChoice(null);
+
+    const nextPost: PostSituationState = {
+      situationId: choice.situationId,
+      teamSide: choice.teamSide,
+      situationLabel: choice.situationLabel,
+      xgValue: choice.xgValue,
+    };
+
+    setPostSituation(nextPost);
+
+    setDesktopDraft({
+      situationId: choice.situationId,
+      teamSide: choice.teamSide,
+      situationLabel: choice.situationLabel,
+      shotResult: "saved",
+      playerId: "",
+      shotType: "",
+      notes: "",
+      x: null,
+      y: null,
+      shotOnly: false,
+    });
+  }
+
+  function goToShotStep(resultPreset?: "goal") {
     if (!postSituation) return;
 
     const search = new URLSearchParams({
-      situationId: postSituation.situationId,
       teamSide: postSituation.teamSide,
       period: String(period),
     });
 
-    if (resultPreset) {
-      search.set("resultPreset", resultPreset);
+    if (postSituation.situationId) {
+      search.set("situationId", postSituation.situationId);
+    }
+
+    if (postSituation.shotOnly) {
+      search.set("shotOnly", "true");
+    }
+
+    if (resultPreset || postSituation.resultPreset) {
+      search.set("resultPreset", resultPreset ?? postSituation.resultPreset!);
     }
 
     router.push(`/matches/${matchId}/shots/new?${search.toString()}`);
   }
 
-  const homeXg = useMemo(() => {
-    return events
-      .filter((event) => event.team_side === "home")
-      .reduce((sum, event) => sum + Number(event.xg_value), 0);
-  }, [events]);
+  function goToDirectGoalFromTransition(choice: NonNullable<TransitionChoiceState>) {
+    router.push(
+      `/matches/${matchId}/shots/new?teamSide=${choice.teamSide}&period=${period}&situationId=${choice.situationId}&resultPreset=goal`
+    );
+  }
 
-  const awayXg = useMemo(() => {
-    return events
-      .filter((event) => event.team_side === "away")
-      .reduce((sum, event) => sum + Number(event.xg_value), 0);
-  }, [events]);
+  function setDesktopGoalDraftFromTransition(
+    choice: NonNullable<TransitionChoiceState>
+  ) {
+    setDesktopDraft({
+      situationId: choice.situationId,
+      teamSide: choice.teamSide,
+      situationLabel: choice.situationLabel,
+      shotResult: "goal",
+      playerId: "",
+      shotType: "",
+      notes: "",
+      x: null,
+      y: null,
+      shotOnly: false,
+    });
+  }
 
-  const teamName = getTeamName(match?.teams) ?? "Hemma";
-  const awayName = match?.opponent_name ?? "Borta";
-  const latest = events[0] ?? null;
+  async function deleteLatestEvent() {
+  if (events.length === 0) return;
 
-  const compactTypes = situationTypes.map((type) => ({
-    ...type,
-    shortLabel: shortenLabel(type.label),
-  }));
+  setDeletingLatest(true);
+  setErrorMessage("");
+
+  try {
+    await deleteLatestLiveEvent(supabase, events, shots);
+
+    clearTransientUi();
+    await loadData();
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte ångra senaste."
+    );
+  } finally {
+    setDeletingLatest(false);
+  }
+}
+
+  async function deleteSituationById(eventId: string) {
+  setDeletingItemId(eventId);
+  setErrorMessage("");
+
+  try {
+    await deleteSituationEvent(supabase, eventId, shots);
+
+    clearTransientUi();
+    await loadData();
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte radera situationen."
+    );
+  } finally {
+    setDeletingItemId(null);
+  }
+}
+
+  async function deleteShotById(shotId: string) {
+  setDeletingItemId(shotId);
+  setErrorMessage("");
+
+  try {
+    await deleteShotEvent(supabase, shotId);
+
+    clearTransientUi();
+    await loadData();
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte radera skottet."
+    );
+  } finally {
+    setDeletingItemId(null);
+  }
+}
+
+  function handleDesktopZoneClick(clientX: number, clientY: number) {
+    const el = zoneRef.current;
+    if (!el || !desktopDraft) return;
+
+    const rect = el.getBoundingClientRect();
+    const rawX = ((clientX - rect.left) / rect.width) * 100;
+    const rawY = ((clientY - rect.top) / rect.height) * 100;
+
+    const nextX = Math.max(0, Math.min(100, rawX));
+    const nextY = Math.max(0, Math.min(100, rawY));
+
+    setDesktopDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            x: Number(nextX.toFixed(2)),
+            y: Number(nextY.toFixed(2)),
+          }
+        : prev
+    );
+  }
+
+  async function saveDesktopShot() {
+  if (!match || !desktopDraft) return;
+
+  setSavingDesktopShot(true);
+  setErrorMessage("");
+
+  try {
+    const {
+      data: { user },
+      error: userError,
+    } = await supabase.auth.getUser();
+
+    if (userError) throw userError;
+    if (!user) throw new Error("Du måste vara inloggad.");
+
+    const shooterStrengthState = getCurrentStrengthState(desktopDraft.teamSide);
+
+    await saveDesktopShotApi({
+      supabase,
+      match,
+      userId: user.id,
+      period,
+      desktopDraft,
+      shooterStrengthState,
+    });
+
+    if (
+      desktopDraft.shotResult === "goal" &&
+      shooterStrengthState === "power_play"
+    ) {
+      await setEvenStrength();
+    } else {
+      clearTransientUi();
+      await loadData();
+    }
+  } catch (err) {
+    setErrorMessage(
+      err instanceof Error ? err.message : "Kunde inte spara skottet."
+    );
+  } finally {
+    setSavingDesktopShot(false);
+  }
+}
+const teamName = useMemo(() => getLiveTeamName(match), [match]);
+const awayName = useMemo(() => getLiveAwayName(match), [match]);
+  
+
+ const homeState = useMemo(
+  () => getCurrentStrengthStateForTeam(strengthStates, "home"),
+  [strengthStates]
+);
+
+const awayState = useMemo(
+  () => getCurrentStrengthStateForTeam(strengthStates, "away"),
+  [strengthStates]
+);
+const homeBaseTypes = useMemo(
+  () => getHomeBaseTypes(situationTypes, homeState),
+  [situationTypes, homeState]
+);
+
+const awayBaseTypes = useMemo(
+  () => getAwayBaseTypes(situationTypes, awayState),
+  [situationTypes, awayState]
+);
+
+  const livePanelClass =
+    "rounded-[28px] border border-white/10 bg-[linear-gradient(180deg,rgba(19,31,54,0.92)_0%,rgba(10,18,34,0.92)_100%)] shadow-[0_18px_60px_rgba(0,0,0,0.35)] backdrop-blur-xl";
+  const liveSoftPanelClass =
+    "rounded-[24px] border border-white/10 bg-white/[0.04] shadow-[0_10px_30px_rgba(0,0,0,0.22)] backdrop-blur-xl";
+  const mutedTextClass = "text-[#dbe8ff]/62";
+  const labelTextClass = "text-[11px] font-semibold uppercase tracking-[0.18em] text-[#dbe8ff]/42";
 
   if (loading) {
     return (
-      <main className="min-h-screen bg-black px-3 py-4 text-white">
-        <div className="mx-auto max-w-md">Laddar...</div>
+      <main className="min-h-screen bg-[#07111f] text-[#f8fbff]">
+        <div className="mx-auto flex min-h-screen max-w-5xl items-center justify-center px-4 py-10">
+          <div className="w-full max-w-md rounded-[28px] border border-white/10 bg-[linear-gradient(180deg,rgba(17,30,54,0.94)_0%,rgba(8,16,31,0.94)_100%)] px-6 py-8 text-center shadow-[0_24px_80px_rgba(0,0,0,0.4)]">
+            <div className="mx-auto mb-4 h-12 w-12 animate-spin rounded-full border-2 border-cyan-400/25 border-t-cyan-300" />
+            <p className="text-sm font-medium text-[#dbe8ff]/80">Laddar livevyn...</p>
+          </div>
+        </div>
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen bg-black text-white">
-      <div className="mx-auto flex max-w-md flex-col gap-3 px-3 py-3 pb-32">
-        <div className="flex items-center justify-between">
-          <Link
-            href={`/matches/${matchId}`}
-            className="text-sm text-white/65 hover:text-white"
-          >
-            ← Tillbaka
-          </Link>
-
-          <button
-            onClick={deleteLatestEvent}
-            disabled={events.length === 0 || deletingLatest}
-            className="rounded-xl border border-red-400/25 bg-red-500/10 px-3 py-2 text-xs text-red-200 disabled:opacity-50"
-          >
-            {deletingLatest ? "Ångrar..." : "Ångra senaste"}
-          </button>
-        </div>
-
-        <section className="rounded-3xl border border-white/10 bg-white/5 p-4">
-          <h1 className="truncate text-xl font-semibold">
-            {teamName} vs {awayName}
-          </h1>
-
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <MiniScoreCard label={teamName} value={homeXg} accent="home" />
-            <MiniScoreCard label={awayName} value={awayXg} accent="away" />
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            {[1, 2, 3, 4].map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setPeriod(p)}
-                className={`rounded-xl px-3 py-2 text-xs font-semibold ${
-                  period === p
-                    ? "bg-white text-black"
-                    : "border border-white/10 bg-black text-white/80"
-                }`}
-              >
-                {p === 4 ? "ÖT" : `P${p}`}
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {errorMessage && (
-          <div className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-300">
-            {errorMessage}
-          </div>
-        )}
-
-        <section className="overflow-hidden rounded-3xl border border-white/10 bg-white/5">
-          <div className="grid grid-cols-[1fr_auto_auto] gap-2 border-b border-white/10 bg-black/25 px-3 py-3">
-            <div className="text-xs font-semibold uppercase tracking-wide text-white/45">
-              Situation
-            </div>
-            <div className="text-center text-xs font-semibold uppercase tracking-wide text-white/45">
-              {truncateTeam(teamName)}
-            </div>
-            <div className="text-center text-xs font-semibold uppercase tracking-wide text-white/45">
-              {truncateTeam(awayName)}
-            </div>
-          </div>
-
-          <div className="grid gap-2 p-3">
-            {compactTypes.map((type) => (
-              <div
-                key={type.key}
-                className="grid grid-cols-[1fr_auto_auto] items-center gap-2 rounded-2xl border border-white/10 bg-black/30 px-3 py-2.5"
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-sm font-semibold">
-                    {type.shortLabel}
-                  </div>
-                  <div className="text-xs text-white/45">
-                    {Number(type.xg_value).toFixed(2)}
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => addSituation("home", type)}
-                  disabled={!!savingKey}
-                  className="flex h-11 min-w-[72px] items-center justify-center rounded-xl bg-emerald-500/18 px-3 text-sm font-semibold text-white ring-1 ring-emerald-400/20 transition active:scale-[0.98] disabled:opacity-60"
-                >
-                  {savingKey === `home-${type.key}` ? "..." : "+"}
-                </button>
-
-                <button
-                  onClick={() => addSituation("away", type)}
-                  disabled={!!savingKey}
-                  className="flex h-11 min-w-[72px] items-center justify-center rounded-xl bg-orange-500/18 px-3 text-sm font-semibold text-white ring-1 ring-orange-400/20 transition active:scale-[0.98] disabled:opacity-60"
-                >
-                  {savingKey === `away-${type.key}` ? "..." : "+"}
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section className="rounded-3xl border border-white/10 bg-white/5 px-4 py-3">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-sm font-semibold">Senaste</h2>
-            <span className="text-xs text-white/45">{events.length} totalt</span>
-          </div>
-
-          {latest ? (
-            <div className="mt-2 flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-black/35 px-3 py-3">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium">
-                  {latest.team_side === "away" ? awayName : teamName} –{" "}
-                  {shortenLabel(getSituationLabel(latest.situation_type_key, situationTypes))}
-                </p>
-                <p className="mt-1 text-xs text-white/45">Period {latest.period}</p>
-              </div>
-
-              <div className="rounded-xl bg-white/5 px-3 py-1.5 text-sm font-semibold">
-                +{Number(latest.xg_value).toFixed(2)}
-              </div>
-            </div>
-          ) : (
-            <p className="mt-2 text-sm text-white/55">Inget loggat ännu.</p>
-          )}
-        </section>
+    <main className="min-h-screen bg-[#07111f] text-[#f8fbff]">
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute left-[-120px] top-[-120px] h-[340px] w-[340px] rounded-full bg-cyan-400/10 blur-3xl" />
+        <div className="absolute right-[-100px] top-[15%] h-[280px] w-[280px] rounded-full bg-fuchsia-500/10 blur-3xl" />
+        <div className="absolute bottom-[-120px] left-[10%] h-[260px] w-[260px] rounded-full bg-lime-400/10 blur-3xl" />
+        <div className="absolute bottom-[8%] right-[12%] h-[220px] w-[220px] rounded-full bg-orange-400/10 blur-3xl" />
       </div>
+      <LiveActiveFormationBar
+  formations={matchFormations}
+  homeState={homeState}
+  awayState={awayState}
+  updatingFormationId={updatingFormationId}
+  onSetActive={setActiveFormation}
+/>
+<MobileLiveView
+  matchId={matchId}
+  teamName={teamName}
+  awayName={awayName}
+  homeXg={homeXg}
+  awayXg={awayXg}
+  homeState={homeState}
+  awayState={awayState}
+  period={period}
+  setPeriod={setPeriod}
+  strengthUpdating={strengthUpdating}
+  setEvenStrength={setEvenStrength}
+  setIsEventLogOpen={setIsEventLogOpen}
+  deleteLatestEvent={deleteLatestEvent}
+  eventsCount={events.length}
+  deletingLatest={deletingLatest}
+  latest={latest}
+  situationTypes={situationTypes}
+  homeBaseTypes={homeBaseTypes}
+  awayBaseTypes={awayBaseTypes}
+  addSituation={addSituation}
+  savingKey={savingKey}
+  startShotOnlyFlow={startShotOnlyFlow}
+  truncateTeam={truncateTeam}
+  shortenLabel={shortenLabel}
+  getSituationLabel={getSituationLabel}
+  livePanelClass={livePanelClass}
+  liveSoftPanelClass={liveSoftPanelClass}
+  labelTextClass={labelTextClass}
+  mutedTextClass={mutedTextClass}
+  errorMessage={errorMessage}
+  resolveFourOnFour={resolveFourOnFour}
+  activateFourOnFour={activateFourOnFour}
+/>
 
-      {postSituation && (
-        <div className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-neutral-950/98 p-4 shadow-2xl backdrop-blur">
-          <div className="mx-auto max-w-md">
-            <div className="rounded-3xl border border-white/10 bg-white/5 p-4">
-              <p className="text-xs uppercase tracking-wide text-white/45">
-                Situation loggad
-              </p>
-              <h3 className="mt-1 text-lg font-semibold">
-                {postSituation.teamSide === "away" ? awayName : teamName} –{" "}
-                {postSituation.situationLabel}
-              </h3>
-              <p className="mt-1 text-sm text-white/60">
-                xG +{postSituation.xgValue.toFixed(2)}
-              </p>
+<DesktopLiveView
+  matchId={matchId}
+  teamName={teamName}
+  awayName={awayName}
+  homeXg={homeXg}
+  awayXg={awayXg}
+  activeFormationPlayerIds={activeFormationPlayerIds}
+  homeState={homeState}
+  awayState={awayState}
+  period={period}
+  setPeriod={setPeriod}
+  strengthUpdating={strengthUpdating}
+  setEvenStrength={setEvenStrength}
+  setIsEventLogOpen={setIsEventLogOpen}
+  deleteLatestEvent={deleteLatestEvent}
+  eventsCount={events.length}
+  deletingLatest={deletingLatest}
+  homeBaseTypes={homeBaseTypes}
+  awayBaseTypes={awayBaseTypes}
+  addSituation={addSituation}
+  savingKey={savingKey}
+  startShotOnlyFlow={startShotOnlyFlow}
+  players={players}
+  transitionChoice={transitionChoice}
+  desktopDraft={desktopDraft}
+  getCurrentStrengthState={getCurrentStrengthState}
+  setTransitionChoice={setTransitionChoice}
+  openShotFlowFromTransition={openShotFlowFromTransition}
+  setDesktopGoalDraftFromTransition={setDesktopGoalDraftFromTransition}
+  setDesktopDraft={setDesktopDraft}
+  zoneRef={zoneRef}
+  latest={latest}
+  situationTypes={situationTypes}
+  savingDesktopShot={savingDesktopShot}
+  handleDesktopZoneClick={handleDesktopZoneClick}
+  clearTransientUi={clearTransientUi}
+  saveDesktopShot={saveDesktopShot}
+  truncateTeam={truncateTeam}
+  livePanelClass={livePanelClass}
+  labelTextClass={labelTextClass}
+  resolveFourOnFour={resolveFourOnFour}
+  activateFourOnFour={activateFourOnFour}
+/>
+      
+      <LiveTransitionChoiceSheet
+        isOpen={!!transitionChoice}
+        awayName={awayName}
+        teamName={teamName}
+        matchId={matchId}
+        period={period}
+        transitionChoice={transitionChoice}
+        onClose={() => setTransitionChoice(null)}
+        onLogShot={() =>
+          transitionChoice && openShotFlowFromTransition(transitionChoice)
+        }
+        onLogDirectGoal={() =>
+          transitionChoice && goToDirectGoalFromTransition(transitionChoice)
+        }
+      />
 
-              <div className="mt-4 grid gap-2">
-                <button
-                  onClick={() => setPostSituation(null)}
-                  className="rounded-2xl border border-white/10 bg-black px-4 py-3 text-sm font-medium text-white"
-                >
-                  Inget avslut
-                </button>
+      <LivePostSituationSheet
+        isOpen={!!postSituation && !transitionChoice}
+        awayName={awayName}
+        teamName={teamName}
+        postSituation={postSituation}
+        onClose={() => setPostSituation(null)}
+        onLogShot={() => goToShotStep()}
+        onLogDirectGoal={() => goToShotStep("goal")}
+      />
 
-                <button
-                  onClick={() => goToShotLogging()}
-                  className="rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-black"
-                >
-                  Logga skott
-                </button>
+      <LiveEventLogSheet
+        isOpen={isEventLogOpen}
+        events={events}
+        shots={shots}
+        situationTypes={situationTypes}
+        teamName={teamName}
+        awayName={awayName}
+        deletingItemId={deletingItemId}
+        onClose={() => setIsEventLogOpen(false)}
+        onDeleteSituation={deleteSituationById}
+        onDeleteShot={deleteShotById}
+      />
 
-                <button
-                  onClick={() => goToShotLogging("goal")}
-                  className="rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-black"
-                >
-                  Logga mål direkt
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      
     </main>
   );
-}
-
-function MiniScoreCard({
-  label,
-  value,
-  accent,
-}: {
-  label: string;
-  value: number;
-  accent: "home" | "away";
-}) {
-  const accentClass =
-    accent === "home"
-      ? "border-emerald-500/20 bg-emerald-500/10"
-      : "border-orange-500/20 bg-orange-500/10";
-
-  return (
-    <div className={`rounded-2xl border p-3 ${accentClass}`}>
-      <p className="truncate text-xs text-white/60">{label}</p>
-      <p className="mt-1 text-3xl font-bold leading-none">{value.toFixed(2)}</p>
-    </div>
-  );
-}
-
-function getTeamName(
-  teams:
-    | {
-        name: string;
-      }
-    | {
-        name: string;
-      }[]
-    | null
-    | undefined
-) {
-  if (!teams) return null;
-  if (Array.isArray(teams)) return teams[0]?.name ?? null;
-  return teams.name;
-}
-
-function getSituationLabel(key: string, types: SituationTypeRow[]) {
-  const found = types.find((type) => type.key === key);
-  return found?.label ?? key;
-}
-
-function shortenLabel(label: string) {
-  switch (label.toLowerCase()) {
-    case "power play":
-      return "PP";
-    case "uppspel / etablerat anfall":
-      return "Etablerat";
-    case "lågkvalitativ chans":
-      return "Slask";
-    default:
-      return label;
-  }
-}
-
-function truncateTeam(name: string) {
-  if (name.length <= 8) return name;
-  return `${name.slice(0, 8)}…`;
 }

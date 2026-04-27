@@ -1,108 +1,60 @@
-"use client";
-
-import { FormEvent, useState } from "react";
-import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
+import { canManageTeams, getAuthContext } from "@/lib/auth-role";
+import NewTeamForm from "@/components/teams/NewTeamForm";
 
-export default function NewTeamPage() {
-  const router = useRouter();
-  const supabase = createClient();
+export default async function NewTeamPage() {
+  const auth = await getAuthContext();
 
-  const [name, setName] = useState("");
-  const [clubName, setClubName] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
+  if (!canManageTeams(auth)) {
+    return (
+      <main className="min-h-screen text-white">
+        <div className="mx-auto max-w-3xl px-6 py-10">
+          <Link href="/dashboard" className="fb-link text-sm">
+            ← Tillbaka
+          </Link>
 
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    setSaving(true);
-    setErrorMessage("");
+          <section className="fb-card mt-6 p-6 md:p-8">
+            <p className="text-xs uppercase tracking-[0.2em] text-red-200/70">
+              Ingen behörighet
+            </p>
 
-    try {
-      const {
-        data: { user },
-        error: userError,
-      } = await supabase.auth.getUser();
+            <h1 className="mt-2 text-3xl font-semibold">
+              Du kan inte skapa lag
+            </h1>
 
-      if (userError) throw userError;
-      if (!user) throw new Error("Du måste vara inloggad.");
-
-      const { data, error } = await supabase
-        .from("teams")
-        .insert({
-          owner_user_id: user.id,
-          name,
-          club_name: clubName || null,
-        })
-        .select("id")
-        .single();
-
-      if (error) throw error;
-
-      router.push(`/teams/${data.id}`);
-      router.refresh();
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Kunde inte skapa laget."
-      );
-    } finally {
-      setSaving(false);
-    }
+            <p className="mt-3 text-base fb-muted">
+              Endast admin eller superadmin kan skapa nya lag.
+            </p>
+          </section>
+        </div>
+      </main>
+    );
   }
 
   return (
-    <main className="min-h-screen bg-black text-white">
-      <div className="mx-auto max-w-2xl px-6 py-10">
-        <Link href="/dashboard" className="text-sm text-white/60 hover:text-white">
+    <main className="min-h-screen text-white">
+      <div className="mx-auto max-w-3xl px-6 py-10">
+        <Link href="/dashboard" className="fb-link text-sm">
           ← Tillbaka
         </Link>
 
-        <div className="mt-6 rounded-2xl border border-white/10 bg-white/5 p-6">
-          <h1 className="text-2xl font-semibold">Skapa lag</h1>
-          <p className="mt-2 text-sm text-white/60">
-            Börja med att skapa laget du vill logga matcher för.
-          </p>
+        <section className="fb-card mt-6 p-6 md:p-8">
+          <div className="max-w-2xl">
+            <p className="text-xs uppercase tracking-[0.2em] text-white/40">
+              Nytt lag
+            </p>
 
-          <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-            <div>
-              <label className="mb-1 block text-sm font-medium">Lagnamn</label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
-                placeholder="IBK Exempel"
-                required
-              />
-            </div>
+            <h1 className="mt-2 text-3xl font-semibold md:text-4xl">
+              Skapa lag
+            </h1>
 
-            <div>
-              <label className="mb-1 block text-sm font-medium">
-                Klubb/Förening
-              </label>
-              <input
-                value={clubName}
-                onChange={(e) => setClubName(e.target.value)}
-                className="w-full rounded-xl border border-white/10 bg-black px-3 py-2 text-white outline-none"
-                placeholder="Exempel IF"
-              />
-            </div>
+            <p className="mt-3 text-base fb-muted">
+              Börja med att skapa laget du vill logga matcher, trupp och analys för.
+            </p>
+          </div>
 
-            {errorMessage && (
-              <p className="rounded-xl bg-red-500/10 px-3 py-2 text-sm text-red-300">
-                {errorMessage}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-xl bg-white px-4 py-2 text-sm font-medium text-black disabled:opacity-50"
-            >
-              {saving ? "Sparar..." : "Skapa lag"}
-            </button>
-          </form>
-        </div>
+          <NewTeamForm organizationId={auth?.organization?.id ?? null} />
+        </section>
       </div>
     </main>
   );

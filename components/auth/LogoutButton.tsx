@@ -16,7 +16,7 @@ export default function LogoutButton() {
   return (
     <button
       onClick={handleLogout}
-      className="rounded-xl border border-white/15 px-4 py-2 text-sm text-white hover:bg-white/5"
+      className="fb-btn fb-btn-ghost text-sm"
     >
       Logga ut
     </button>
